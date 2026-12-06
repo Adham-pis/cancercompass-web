@@ -1,0 +1,15 @@
+{
+  "name": "CancerCompass",
+  "short_name": "CancerCompass",
+  "description": "Practical support for cancer patients and their families.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f9f8",
+  "theme_color": "#f4f9f8",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}
