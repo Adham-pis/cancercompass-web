@@ -59,6 +59,7 @@
     `<time datetime="${esc(iso)}" data-rel="${esc(iso)}" title="${esc(U.fmtDateTime(iso))}">${esc(U.relTime(iso))}</time>`;
   const avatar = (id) => `<span class="avatar" aria-hidden="true">${esc([...nameText(id)][0] || '?')}</span>`;
   const empty = (text) => `<p class="empty">${text}</p>`;
+  const NETWORK_ERROR = 'Couldn’t reach CancerCompass. Check your connection and try again.';
 
   function chip(req) {
     let label = esc(S.STATUS_LABEL[req.status]);
@@ -142,27 +143,230 @@
 
   /* =============================================================== screens */
 
+  const brand = () => `<div class="brand">${icon('compass', 30)}<span class="serif">CancerCompass</span></div>`;
+  const notMedical = '<p class="fine">CancerCompass is for practical planning. It doesn’t provide medical care.</p>';
+
   function viewStart() {
     return `<section class="start">
-      <div class="brand">${icon('compass', 30)}<span class="serif">CancerCompass</span></div>
+      ${brand()}
       <h1 class="serif start-title" tabindex="-1">Practical support, one step at a time</h1>
-      <p class="muted">Who is using CancerCompass today?</p>
+      <p class="muted">Patients ask for everyday help; the people close to them see it and offer to take care of it.</p>
       <div class="role-list">
-        <button class="role-card role-patient" data-action="choose-role" data-role="patient">
+        <a class="role-card role-patient" href="#/signup">
+          <span class="role-icon">${icon('plus', 26)}</span>
+          <span class="row-main"><span class="role-name serif">Create an account</span>
+          <span class="role-desc">For patients and for family members. It takes a minute.</span></span>
+          ${icon('chev')}
+        </a>
+        <a class="role-card role-family" href="#/signin">
           <span class="role-icon">${icon('user', 26)}</span>
-          <span class="row-main"><span class="role-name serif">I’m a patient</span>
-          <span class="role-desc">Plan appointments and ask the people close to you for practical help.</span></span>
+          <span class="row-main"><span class="role-name serif">Sign in</span>
+          <span class="role-desc">Already have an account? Pick up where you left off.</span></span>
           ${icon('chev')}
-        </button>
-        <button class="role-card role-family" data-action="choose-role" data-role="family">
-          <span class="role-icon">${icon('people', 26)}</span>
-          <span class="row-main"><span class="role-name serif">I’m a family member</span>
-          <span class="role-desc">Support someone you love with everyday tasks.</span></span>
-          ${icon('chev')}
-        </button>
+        </a>
       </div>
-      <p class="fine">CancerCompass is for practical planning. It doesn’t provide medical care.</p>
+      ${notMedical}
     </section>`;
+  }
+
+  function viewLoading() {
+    return `<section class="start loading">${brand()}<p class="muted" role="status">Loading your family’s updates…</p></section>`;
+  }
+
+  function viewOffline() {
+    return `<section class="start">${brand()}
+      <h1 class="serif start-title" tabindex="-1">You’re offline</h1>
+      <p class="muted">CancerCompass needs a connection the first time you sign in on this device. Check your connection and try again.</p>
+      <button class="btn primary block" data-action="retry">Try again</button></section>`;
+  }
+
+  function viewNotConfigured() {
+    return `<section class="start">${brand()}
+      <h1 class="serif start-title" tabindex="-1">Almost ready</h1>
+      <p class="muted">This copy of CancerCompass isn’t connected to its database yet. Add the Supabase address and key in <code>js/config.js</code>.</p></section>`;
+  }
+
+  const AUTH_ERRORS = {
+    wrong_login: 'That email and password don’t match. Check them and try again.',
+    email_taken: 'There’s already an account with this email. Try signing in instead.',
+    weak_password: `Please choose a longer password (at least ${S.MIN_PASSWORD} characters).`,
+    bad_email: 'Please check the email address.',
+    confirm_email: 'Please confirm your email address using the link we sent, then sign in.',
+    network: NETWORK_ERROR,
+    unknown: 'Something went wrong. Please try again.',
+  };
+
+  /** Disables a submit button while a change is being saved. */
+  async function busy(btn, label, work) {
+    const old = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = label;
+    try {
+      return await work();
+    } finally {
+      if (btn.isConnected) {
+        btn.innerHTML = old;
+        btn.disabled = false;
+      }
+    }
+  }
+
+  function roleFields(selected = '') {
+    return `<fieldset class="role-pick"><legend class="label">I am…</legend>
+        <label class="role-option"><input type="radio" name="role" value="patient" ${selected === 'patient' ? 'checked' : ''} />
+          <span><strong>A patient</strong><span class="muted"> · I’ll ask for help</span></span></label>
+        <label class="role-option"><input type="radio" name="role" value="family" ${selected === 'family' ? 'checked' : ''} />
+          <span><strong>A family member or friend</strong><span class="muted"> · I’ll help</span></span></label>
+      </fieldset>
+      <div id="rel-wrap" hidden>
+        <label class="label" for="s-rel">Relationship to the patient <span class="optional">(optional)</span></label>
+        <input id="s-rel" type="text" dir="auto" maxlength="30" placeholder="For example: Sister, Son, Friend" />
+      </div>`;
+  }
+
+  function viewSignup() {
+    const html = `<section class="start">${brand()}
+      <h1 class="serif start-title" tabindex="-1">Create your account</h1>
+      <form class="card form" id="signup" novalidate>
+        <label class="label" for="s-name">Your first name</label>
+        <input id="s-name" type="text" dir="auto" maxlength="40" autocomplete="given-name" />
+        <label class="label" for="s-email">Email</label>
+        <input id="s-email" type="email" autocomplete="email" inputmode="email" autocapitalize="off" />
+        <label class="label" for="s-pass">Password</label>
+        <input id="s-pass" type="password" autocomplete="new-password" minlength="${S.MIN_PASSWORD}" />
+        <p class="hint">At least ${S.MIN_PASSWORD} characters.</p>
+        ${roleFields()}
+        <p class="form-error" id="s-error" role="alert"></p>
+        <button class="btn primary block" id="s-save" type="submit" disabled>Create account</button>
+      </form>
+      <p class="muted center">Already have an account? <a href="#/signin">Sign in</a></p>
+      ${notMedical}</section>`;
+    const mount = (root) => {
+      const form = root.querySelector('#signup');
+      const [name, email, pass, save, err, relWrap, rel] = ['#s-name', '#s-email', '#s-pass', '#s-save', '#s-error', '#rel-wrap', '#s-rel'].map(
+        (s) => form.querySelector(s)
+      );
+      const role = () => (form.querySelector('input[name="role"]:checked') || {}).value;
+      const update = () => {
+        relWrap.hidden = role() !== 'family';
+        save.disabled = !(U.visibleLength(name.value) >= 1 && email.value.includes('@') && pass.value.length >= S.MIN_PASSWORD && role());
+      };
+      form.addEventListener('input', update);
+      form.addEventListener('change', update);
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (save.disabled) return;
+        err.textContent = '';
+        const r = await busy(save, 'Creating your account…', () =>
+          S.signUp({ name: name.value, email: email.value, password: pass.value, role: role(), relation: rel.value })
+        );
+        if (!r.ok) {
+          err.textContent = AUTH_ERRORS[r.reason] || AUTH_ERRORS.unknown;
+          return;
+        }
+        toast(`Welcome, ${nameText(S.currentUser() ? S.currentUser().id : '')}.`);
+        go('#/home', { replace: true });
+      });
+      update();
+    };
+    return { html, mount };
+  }
+
+  function viewSignin() {
+    const html = `<section class="start">${brand()}
+      <h1 class="serif start-title" tabindex="-1">Welcome back</h1>
+      <form class="card form" id="signin" novalidate>
+        <label class="label" for="l-email">Email</label>
+        <input id="l-email" type="email" autocomplete="username" inputmode="email" autocapitalize="off" />
+        <label class="label" for="l-pass">Password</label>
+        <input id="l-pass" type="password" autocomplete="current-password" />
+        <p class="form-error" id="l-error" role="alert"></p>
+        <button class="btn primary block" id="l-save" type="submit" disabled>Sign in</button>
+      </form>
+      <p class="muted center">New to CancerCompass? <a href="#/signup">Create an account</a></p>
+      ${notMedical}</section>`;
+    const mount = (root) => {
+      const form = root.querySelector('#signin');
+      const [email, pass, save, err] = ['#l-email', '#l-pass', '#l-save', '#l-error'].map((s) => form.querySelector(s));
+      form.addEventListener('input', () => (save.disabled = !(email.value.includes('@') && pass.value)));
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (save.disabled) return;
+        err.textContent = '';
+        const r = await busy(save, 'Signing in…', () => S.signIn(email.value, pass.value));
+        if (!r.ok) err.textContent = AUTH_ERRORS[r.reason] || AUTH_ERRORS.unknown;
+        // On success the store loads the account and the router moves on.
+      });
+    };
+    return { html, mount };
+  }
+
+  /** Signed in but the profile step didn't finish (e.g. the connection dropped during sign-up). */
+  function viewFinishProfile() {
+    const html = `<section class="start">${brand()}
+      <h1 class="serif start-title" tabindex="-1">One more step</h1>
+      <form class="card form" id="finish" novalidate>
+        <label class="label" for="s-name">Your first name</label>
+        <input id="s-name" type="text" dir="auto" maxlength="40" autocomplete="given-name" />
+        ${roleFields()}
+        <p class="form-error" id="s-error" role="alert"></p>
+        <button class="btn primary block" id="s-save" type="submit" disabled>Continue</button>
+      </form>
+      <p class="muted center"><button class="text-btn" data-action="sign-out-now">Sign out</button></p></section>`;
+    const mount = (root) => {
+      const form = root.querySelector('#finish');
+      const [name, save, err, relWrap, rel] = ['#s-name', '#s-save', '#s-error', '#rel-wrap', '#s-rel'].map((s) => form.querySelector(s));
+      const role = () => (form.querySelector('input[name="role"]:checked') || {}).value;
+      const update = () => {
+        relWrap.hidden = role() !== 'family';
+        save.disabled = !(U.visibleLength(name.value) >= 1 && role());
+      };
+      form.addEventListener('input', update);
+      form.addEventListener('change', update);
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (save.disabled) return;
+        const r = await busy(save, 'Saving…', () => S.createProfile({ name: name.value, role: role(), relation: rel.value }));
+        if (!r.ok) err.textContent = AUTH_ERRORS.network;
+        else go('#/home', { replace: true });
+      });
+    };
+    return { html, mount };
+  }
+
+  /** A family member enters the code the patient shared with them. */
+  function viewJoin(u) {
+    if (isPatient(u)) return { redirect: '#/contacts' };
+    const html =
+      header('Connect with a patient', { back: '#/home' }) +
+      `<form class="card form" id="join" novalidate>
+        <p class="lead">Ask the person you’re supporting for their invite code. They’ll find it in <strong>More → Family &amp; contacts</strong>.</p>
+        <label class="label" for="j-code">Invite code</label>
+        <input id="j-code" type="text" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false"
+          class="code-input" placeholder="For example: K7Q4MX" />
+        <p class="form-error" id="j-error" role="alert"></p>
+        <button class="btn primary block" id="j-save" type="submit" disabled>Connect</button>
+      </form>`;
+    const mount = (root) => {
+      const form = root.querySelector('#join');
+      const [code, save, err] = ['#j-code', '#j-save', '#j-error'].map((s) => form.querySelector(s));
+      form.addEventListener('input', () => (save.disabled = code.value.replace(/[^a-z0-9]/gi, '').length < 6));
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (save.disabled) return;
+        err.textContent = '';
+        const r = await busy(save, 'Connecting…', () => S.joinWithCode(code.value));
+        if (!r.ok) {
+          err.textContent =
+            r.reason === 'wrong_code' ? 'That code didn’t match anyone. Check it with the patient and try again.' : AUTH_ERRORS.network;
+          return;
+        }
+        toast(`You’re now connected with ${r.patientName}. You’ll see their requests here.`);
+        go('#/home', { replace: true });
+      });
+      code.focus();
+    };
+    return { html, mount };
   }
 
   function viewHome(u) {
@@ -194,8 +398,9 @@
     const hero = patient
       ? `<h2 class="serif">Supporting ${nm(patient.id)}</h2>
          <p>Small things make a big difference. When ${nm(patient.id)} asks for help, you’ll see it here first.</p>`
-      : `<h2 class="serif">You’re not linked to anyone yet</h2>
-         <p>When a patient adds you in Family &amp; contacts, their requests will appear here.</p>`;
+      : `<h2 class="serif">You’re not connected to anyone yet</h2>
+         <p>Ask the person you’re supporting for their invite code. Once you enter it, their requests appear here.</p>
+         <a class="btn primary block" href="#/join">Enter an invite code</a>`;
     return `<header class="home-head">
         <div><p class="muted greet">${U.greeting()},</p>
         <h1 class="serif" tabindex="-1">${nm(u.id)} <span class="role-tag">· Family Member</span></h1></div>${bell()}
@@ -285,8 +490,8 @@
     const mine = S.requestsFor(u);
     const audience = fam.length
       ? `<p class="audience" id="f-audience">${icon('people', 18)}<span>Your family members will see this: ${listNames(fam.map((f) => f.id))}.</span></p>`
-      : `<p class="audience warn" id="f-audience">${icon('info', 18)}<span>No family members are linked yet, so no one will see this request.
-         <a href="#/contacts">Add someone in Family &amp; contacts</a>.</span></p>`;
+      : `<p class="audience warn" id="f-audience">${icon('info', 18)}<span>No family members are connected yet, so no one will see this request.
+         <a href="#/contacts">Share your invite code in Family &amp; contacts</a>.</span></p>`;
     const catOptions = S.CATEGORIES.map(
       (c) => `<option value="${esc(c)}" ${req && req.category === c ? 'selected' : ''}>${esc(c)}</option>`
     ).join('');
@@ -355,7 +560,7 @@
         update();
       });
       form.addEventListener('change', update);
-      form.addEventListener('submit', (e) => {
+      form.addEventListener('submit', async (e) => {
         e.preventDefault();
         if (save.disabled) return;
         const draft = {
@@ -364,22 +569,29 @@
           appointmentId: cat.value === 'Appointment assistance' ? appt.value || null : null,
         };
         if (editId) {
-          const r = S.updateRequest(editId, u.id, draft);
-          delete form.dataset.dirty;
+          const r = await busy(save, 'Saving…', () => S.updateRequest(editId, u.id, draft));
           if (!r.ok) {
-            toast(r.reason === 'locked' ? 'This request can’t be edited any more — someone is already helping.' : 'Couldn’t save your changes.');
+            toast(
+              r.reason === 'locked'
+                ? 'This request can’t be edited any more — someone is already helping.'
+                : r.reason === 'network'
+                  ? NETWORK_ERROR
+                  : 'Couldn’t save your changes.'
+            );
+            if (r.reason === 'network') return; // keep what they typed
           } else {
             toast(r.unchanged ? 'No changes to save.' : 'Changes saved. Your family members can see the update.');
           }
+          delete form.dataset.dirty;
           goBack(`#/requests/${editId}`);
           return;
         }
-        const r = S.createRequest(u.id, draft);
-        if (!r.ok) return toast('Please check the form and try again.');
+        const r = await busy(save, 'Saving…', () => S.createRequest(u.id, draft));
+        if (!r.ok) return toast(r.reason === 'network' ? NETWORK_ERROR : 'Please check the form and try again.');
         toast(
           r.sharedWith
             ? 'Request shared with your family members. It was not sent to a medical service.'
-            : 'Request saved. No family members are linked yet, so no one has been notified.'
+            : 'Request saved. No family members are connected yet, so no one has been notified.'
         );
         delete form.dataset.dirty;
         render();
@@ -624,10 +836,18 @@
           txt.focus();
         };
       }
-      form.addEventListener('submit', (e) => {
+      form.addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!txt.value.trim()) return;
-        S.sendMessage(u.id, otherId, txt.value, quoteRequestId);
+        if (!txt.value.trim() || send.dataset.sending) return;
+        send.dataset.sending = '1';
+        send.disabled = true;
+        const r = await S.sendMessage(u.id, otherId, txt.value, quoteRequestId);
+        delete send.dataset.sending;
+        if (!r.ok) {
+          send.disabled = false;
+          toast(NETWORK_ERROR); // keep the text so nothing is lost
+          return;
+        }
         history.replaceState(null, '', `#/messages/${otherId}`);
         delete form.dataset.dirty;
         render();
@@ -673,10 +893,13 @@
         form.dataset.dirty = '1';
         save.disabled = !(U.visibleLength(title.value) >= 2 && date.value && time.value);
       });
-      form.addEventListener('submit', (e) => {
+      form.addEventListener('submit', async (e) => {
         e.preventDefault();
         if (save.disabled) return;
-        S.addAppointment(u.id, { title: title.value, at: new Date(`${date.value}T${time.value}`).toISOString() });
+        const r = await busy(save, 'Adding…', () =>
+          S.addAppointment(u.id, { title: title.value, at: new Date(`${date.value}T${time.value}`).toISOString() })
+        );
+        if (!r.ok) return toast(NETWORK_ERROR);
         delete form.dataset.dirty;
         toast('Appointment added.');
         render();
@@ -704,41 +927,45 @@
 
   function viewProfile(u) {
     const patient = isPatient(u);
-    const fams = S.familyUsers();
-    const html =
+    return (
       header('My profile', { back: '#/more' }) +
       `<section class="card profile">${avatar(u.id)}
         <div><div class="detail-name">${nm(u.id)}</div><div class="muted">${patient ? 'Patient' : `Family Member${u.relation ? ` · ${esc(u.relation)}` : ''}`}</div></div>
       </section>
-      ${
-        patient
-          ? ''
-          : `<section class="card form">
-          <label class="label" for="p-switch">Viewing as</label>
-          <select id="p-switch">${fams.map((f) => `<option value="${esc(f.id)}" ${f.id === u.id ? 'selected' : ''}>${esc(f.name)}${f.relation ? ` (${esc(f.relation)})` : ''}</option>`).join('')}</select>
-          <p class="notice">Prototype only: switch family members to see how a request looks to someone who isn’t handling it.</p>
-        </section>`
-      }
       <div class="actions">
-        <button class="btn secondary block" data-action="switch-role">Switch role</button>
-        <button class="btn ghost block" data-action="reset-demo">Reset demo data</button>
-      </div>`;
-    const mount = (root) => {
-      const sel = root.querySelector('#p-switch');
-      if (sel)
-        sel.onchange = () => {
-          S.signIn(sel.value);
-          toast(`Now viewing as ${nameText(sel.value)}.`);
-          render();
-        };
-    };
-    return { html, mount };
+        <button class="btn secondary block" data-action="sign-out">Sign out</button>
+      </div>`
+    );
+  }
+
+  async function shareCode(code) {
+    const text = `Join me on CancerCompass so you can see when I need a hand. My invite code is ${code}. ${location.origin}${location.pathname}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'CancerCompass invite', text });
+        return;
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('Invite copied. Paste it into a message to your family.');
+    } catch (e) {
+      toast(`Your invite code is ${code}.`);
+    }
   }
 
   function viewContacts(u) {
     if (!isPatient(u)) {
       const p = S.patientsOf(u.id)[0];
-      if (!p) return header('Family & contacts', { back: '#/more' }) + empty('You’re not linked to anyone yet.');
+      if (!p) {
+        return (
+          header('Family &amp; contacts', { back: '#/more' }) +
+          empty('You’re not connected to anyone yet.') +
+          '<div class="actions"><a class="btn primary block" href="#/join">Enter an invite code</a></div>'
+        );
+      }
       const others = S.familyOf(p.id);
       return (
         header('Family &amp; contacts', { back: '#/more' }) +
@@ -754,8 +981,9 @@
       );
     }
     const linked = S.familyOf(u.id);
-    const unlinked = S.familyUsers().filter((f) => !S.isLinked(u.id, f.id));
-    const html =
+    const code = u.inviteCode || '';
+    const pretty = code.length === 6 ? `${code.slice(0, 3)}-${code.slice(3)}` : code;
+    return (
       header('Family &amp; contacts', { back: '#/more' }) +
       `<p class="lead">The people listed here can see your help requests and offer to take care of them.</p>
       ${
@@ -767,46 +995,17 @@
               <button class="btn ghost danger-text compact" data-action="unlink" data-id="${esc(f.id)}">Remove</button></li>`
               )
               .join('')}</ul>`
-          : empty('No family members linked yet. Add someone below so they can see your requests.')
+          : empty('No one is connected yet. Share your invite code below so your family can see your requests.')
       }
-      ${
-        unlinked.length
-          ? `<h2 class="section-title serif">Previously added</h2><ul class="stack plain">${unlinked
-              .map(
-                (f) => `<li class="card row">${avatar(f.id)}<span class="row-main"><span class="row-title">${nm(f.id)}</span>
-              <span class="row-sub">${esc(f.relation || 'Family')} · can’t see your requests</span></span>
-              <button class="btn secondary compact" data-action="link" data-id="${esc(f.id)}">Add back</button></li>`
-              )
-              .join('')}</ul>`
-          : ''
-      }
-      <h2 class="section-title serif">Add a family member</h2>
-      <form class="card form" id="add-fam" novalidate>
-        <label class="label" for="c-name">Name</label>
-        <input id="c-name" type="text" dir="auto" maxlength="40" autocomplete="off" />
-        <label class="label" for="c-rel">Relationship <span class="optional">(optional)</span></label>
-        <input id="c-rel" type="text" dir="auto" maxlength="30" placeholder="For example: Daughter, Friend" />
-        <button class="btn primary block" id="c-save" type="submit" disabled>Add to my people</button>
-      </form>`;
-    const mount = (root) => {
-      const form = root.querySelector('#add-fam');
-      const name = form.querySelector('#c-name');
-      const rel = form.querySelector('#c-rel');
-      const save = form.querySelector('#c-save');
-      form.addEventListener('input', () => {
-        form.dataset.dirty = '1';
-        save.disabled = U.visibleLength(name.value) < 2;
-      });
-      form.addEventListener('submit', (e) => {
-        e.preventDefault();
-        if (save.disabled) return;
-        const f = S.addFamilyMember(u.id, { name: name.value, relation: rel.value });
-        delete form.dataset.dirty;
-        toast(`${f.name} can now see your help requests.`);
-        render();
-      });
-    };
-    return { html, mount };
+      <h2 class="section-title serif">Invite your family</h2>
+      <section class="card invite">
+        <p>Send this code to the people you want to help you. They create an account, choose “family member”, and enter it.</p>
+        <p class="invite-code" aria-label="Invite code ${esc(code.split('').join(' '))}">${esc(pretty)}</p>
+        <button class="btn primary block" data-action="share-code" data-code="${esc(code)}">${icon('send', 18)}<span>Share invite</span></button>
+        <button class="btn ghost block" data-action="new-code">Make a new code</button>
+        <p class="notice">A new code stops the old one from working. People already connected stay connected.</p>
+      </section>`
+    );
   }
 
   function viewResources() {
@@ -828,6 +1027,9 @@
 
   const ROUTES = [
     { re: /^\/start$/, view: viewStart, noTab: true, public: true },
+    { re: /^\/signup$/, view: viewSignup, noTab: true, public: true },
+    { re: /^\/signin$/, view: viewSignin, noTab: true, public: true },
+    { re: /^\/join$/, view: viewJoin, tab: 'more' },
     { re: /^\/home$/, view: viewHome, tab: 'home' },
     { re: /^\/notifications$/, view: viewNotifications, tab: 'home' },
     { re: /^\/help$/, view: (u) => viewHelpForm(u, null), tab: 'home' },
@@ -880,19 +1082,39 @@
     document.querySelectorAll('[data-bell]').forEach((el) => (el.outerHTML = bell()));
   }
 
+  /** A whole-screen view shown outside the normal routes (loading, offline, setup). */
+  function showPlain(out) {
+    const v = typeof out === 'string' ? { html: out } : out;
+    document.body.className = 'theme-start';
+    view.innerHTML = v.html;
+    tabbar.hidden = true;
+    lastPath = null;
+    if (v.mount) v.mount(view);
+  }
+
   function render() {
     const { path, query } = parseHash();
-    const u = me();
-    if (!u && path !== '/start') return go('#/start', { replace: true });
+    const st = S.state();
+    if (st === 'not_configured') return showPlain(viewNotConfigured());
+    if (st === 'loading') return showPlain(viewLoading());
+    if (st === 'offline') return showPlain(viewOffline());
+    if (st === 'needs_profile') return showPlain(viewFinishProfile());
+
+    const u = st === 'ready' ? me() : null;
     const route = ROUTES.find((r) => r.re.test(path));
-    if (!route) return go(u ? '#/home' : '#/start', { replace: true });
+    if (!u) {
+      if (!route || !route.public) return go('#/start', { replace: true });
+    } else if (!route || route.public) {
+      depth = 0;
+      return go('#/home', { replace: true });
+    }
 
     const params = path.match(route.re).slice(1);
     const out = route.view(u, ...params, query);
     const v = typeof out === 'string' ? { html: out } : out;
     if (v.redirect) return go(v.redirect, { replace: true });
 
-    document.body.className = u && path !== '/start' ? `theme-${u.role}` : 'theme-start';
+    document.body.className = u ? `theme-${u.role}` : 'theme-start';
     view.innerHTML = v.html;
     tabbar.hidden = !!route.noTab;
     if (!route.noTab) {
@@ -927,14 +1149,6 @@
   const actions = {
     back: (el) => goBack(el.dataset.fallback || '#/home'),
 
-    'choose-role': (el) => {
-      if (el.dataset.role === 'patient') S.signIn('p1');
-      else S.signIn((S.familyUsers()[0] || {}).id || 'f1');
-      depth = 0;
-      go('#/home', { replace: true });
-      render();
-    },
-
     'open-notif': (el) => {
       const n = S.markRead(el.dataset.id, me().id);
       if (!n) return render();
@@ -947,18 +1161,23 @@
       render();
     },
 
-    take: (el) => {
-      const u = me();
-      const r = S.takeRequest(el.dataset.id, u.id);
-      if (r.ok) toast(`Thank you. ${nameText(r.request.patientId)} will see that you’re taking care of it.`);
-      else if (r.reason === 'in_progress') toast(`${nameText(r.request.assigneeId)} is already handling this.`);
+    take: async (el) => {
+      if (el.disabled) return;
+      const r = await busy(el, 'Saving…', () => S.takeRequest(el.dataset.id));
+      const req = r.request || {};
+      if (r.ok) toast(`Thank you. ${nameText(req.patientId)} will see that you’re taking care of it.`);
+      else if (r.reason === 'network') toast(NETWORK_ERROR);
+      else if (r.reason === 'in_progress') toast(`${nameText(r.assignee_id || req.assigneeId)} is already handling this.`);
       else toast('This request is no longer open.');
       render();
     },
 
-    done: (el) => {
-      const r = S.completeRequest(el.dataset.id, me().id);
-      toast(r.ok ? `Marked as done. ${nameText(r.request.patientId)} will see it’s taken care of.` : 'Only the person handling this can mark it as done.');
+    done: async (el) => {
+      if (el.disabled) return;
+      const r = await busy(el, 'Saving…', () => S.completeRequest(el.dataset.id));
+      const req = r.request || {};
+      if (r.ok) toast(`Marked as done. ${nameText(req.patientId)} will see it’s taken care of.`);
+      else toast(r.reason === 'network' ? NETWORK_ERROR : 'Only the person handling this can mark it as done.');
       render();
     },
 
@@ -971,8 +1190,10 @@
         danger: true,
       });
       if (!ok) return;
-      const r = S.cancelRequest(el.dataset.id, me().id);
-      toast(r.ok ? 'Request cancelled.' : 'Someone is already helping with this, so it can’t be cancelled here. Send them a message instead.');
+      const r = await S.cancelRequest(el.dataset.id);
+      if (r.ok) toast('Request cancelled.');
+      else if (r.reason === 'network') toast(NETWORK_ERROR);
+      else toast('Someone is already helping with this, so it can’t be cancelled here. Send them a message instead.');
       render();
     },
 
@@ -986,38 +1207,46 @@
         danger: true,
       });
       if (!ok) return;
-      S.unlinkFamily(me().id, id);
-      toast(`${nameText(id)} has been removed.`);
+      const who = nameText(id);
+      const r = await S.unlinkFamily(me().id, id);
+      toast(r.ok ? `${who} has been removed. To reconnect, share a new invite code with them.` : NETWORK_ERROR);
       render();
     },
 
-    link: (el) => {
-      S.linkFamily(me().id, el.dataset.id);
-      toast(`${nameText(el.dataset.id)} can see your help requests again.`);
-      render();
-    },
+    'share-code': (el) => shareCode(el.dataset.code),
 
-    'switch-role': () => {
-      S.signOut();
-      depth = 0;
-      go('#/start', { replace: true });
-      render();
-    },
-
-    'reset-demo': async () => {
+    'new-code': async (el) => {
       const ok = await confirmDialog({
-        title: 'Reset demo data?',
-        body: `This clears all requests, messages and notifications and restores the starting people (${esc(listNamesText(['p1', 'f1', 'f2']))}). It can’t be undone.`,
-        confirm: 'Reset',
-        cancel: 'Keep my data',
-        danger: true,
+        title: 'Make a new invite code?',
+        body: 'The old code will stop working. People already connected to you stay connected.',
+        confirm: 'Make new code',
+        cancel: 'Keep this code',
       });
       if (!ok) return;
-      S.reset();
-      if (!me()) S.signOut();
-      toast('Demo data reset.');
-      go(me() ? '#/home' : '#/start', { replace: true });
+      const r = await S.newInviteCode();
+      toast(r.ok ? 'Your new invite code is ready.' : NETWORK_ERROR);
       render();
+    },
+
+    retry: (el) => busy(el, 'Trying again…', () => S.refresh()).then(render),
+
+    'sign-out': async () => {
+      const ok = await confirmDialog({
+        title: 'Sign out?',
+        body: 'You’ll need your email and password to sign in again on this device.',
+        confirm: 'Sign out',
+        cancel: 'Stay signed in',
+      });
+      if (!ok) return;
+      await S.signOut();
+      depth = 0;
+      go('#/start', { replace: true });
+    },
+
+    'sign-out-now': async () => {
+      await S.signOut();
+      depth = 0;
+      go('#/start', { replace: true });
     },
   };
 
@@ -1030,13 +1259,16 @@
 
   /* ======================================================= live updates */
 
-  // Another tab changed the data (e.g. Rawda took Karim's request): refresh,
-  // unless this tab is in the middle of typing, in which case only the bell updates.
+  // Someone else changed the data (e.g. Rawda took Karim's request on her phone): redraw,
+  // unless this screen is in the middle of typing, in which case only the bell updates.
+  let lastState = S.state();
   S.onExternalChange(() => {
-    const u = me();
-    if (S.hasSession() && !u) S.signOut();
+    const st = S.state();
+    const stateChanged = st !== lastState;
+    lastState = st;
     const typing = view.querySelector('[data-dirty="1"]');
-    if (typing) refreshBell();
+    if (!stateChanged && st === 'ready' && typing) refreshBell();
+    else if (!stateChanged && st === 'signed_out' && view.querySelector('form')) return; // keep a half-filled sign-in form
     else render();
   });
 

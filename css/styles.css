@@ -408,6 +408,37 @@ dl.meta dd { margin: 0; text-align: end; font-weight: 500; }
 .role-name { display: block; font-size: 19px; }
 .role-desc { display: block; margin-top: 2px; font-size: 14px; color: var(--muted); }
 .fine { font-size: 13px; color: var(--muted); }
+a.role-card { text-decoration: none; }
+.role-card > svg { color: var(--muted); flex-shrink: 0; }
+.center { text-align: center; }
+.start .form { margin-top: 18px; }
+.loading { min-height: 60vh; display: grid; align-content: center; justify-items: center; gap: 14px; }
+
+/* ----------------------------------------------------- accounts & invites */
+
+input[type="email"], input[type="password"] {
+  width: 100%; padding: 12px 14px;
+  font: 16px/1.4 var(--sans); color: var(--ink);
+  background: #fff; border: 1.5px solid #c9d3d1; border-radius: var(--radius-sm);
+}
+.form .hint { margin: 6px 2px 0; font-size: 14px; color: var(--muted); }
+.form-error { margin: 12px 2px 0; color: var(--danger); font-weight: 600; font-size: 15px; }
+.form-error:empty { display: none; }
+.form .btn.block { margin-top: 18px; }
+.role-pick { border: 0; padding: 0; margin: 0; }
+.role-pick .label { padding: 0; }
+.role-option {
+  display: flex; align-items: center; gap: 12px; padding: 14px; margin-top: 10px;
+  background: #fff; border: 1.5px solid #c9d3d1; border-radius: var(--radius-sm); cursor: pointer;
+}
+.role-option input { width: 20px; height: 20px; margin: 0; accent-color: #1f7a74; flex-shrink: 0; }
+.role-option:has(input:checked) { border-color: #1f7a74; background: #f0f8f6; }
+.invite { text-align: center; }
+.invite-code {
+  display: block; margin: 10px 0 14px; direction: ltr;
+  font: 700 34px/1.2 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: .12em; color: var(--accent-strong);
+}
+.code-input { text-transform: uppercase; letter-spacing: .14em; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; direction: ltr; }
 
 /* ----------------------------------------------------------- narrow phones */
 

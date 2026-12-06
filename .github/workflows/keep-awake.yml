@@ -1,0 +1,20 @@
+# Free Supabase projects pause after about a week with no use. This calls the database
+# every three days so CancerCompass stays awake even in quiet weeks.
+# The key below is the publishable key, which is public by design (it is also in js/config.js).
+name: Keep database awake
+
+on:
+  schedule:
+    - cron: '23 6 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping the database
+        run: |
+          curl -fsS -X POST "https://dczqorxkdhysjwzffwmu.supabase.co/rest/v1/rpc/ping" \
+            -H "apikey: sb_publishable_G0lySPKBg4lYdhCAPpI2bA_R-zsOzSn" \
+            -H "Content-Type: application/json" \
+            -d '{}'

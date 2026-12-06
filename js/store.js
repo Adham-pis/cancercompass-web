@@ -1,157 +1,296 @@
 /*
- * CancerCompass — data store.
+ * CancerCompass — data store, shared through Supabase.
  *
- * Everything lives in localStorage under one key so that two tabs (e.g. Karim in one,
- * Rawda in another) share the same data and see each other's changes live via the
- * `storage` event. Who is signed in is kept per tab in sessionStorage.
- *
- * Notifications are never hard-coded: every change to a request goes through
- * `record()`, which appends to the request's history and fans out one notification
- * to every person involved except the one who made the change.
+ * Every family member's phone reads the same online database. The rules (only one taker,
+ * only the patient edits, who sees what) are enforced by the database itself: see
+ * supabase/schema.sql. Changes go through database functions; this file mirrors the
+ * signed-in person's circle in memory so screens can read it instantly, refreshes it when
+ * the database reports a change (live updates), and keeps a copy on the device so the app
+ * opens with the last known data when offline.
  */
 window.CC = window.CC || {};
 
 CC.store = (() => {
-  const { uid, excerpt, visibleLength } = CC.util;
+  const { visibleLength } = CC.util;
 
-  const KEY = 'cancercompass.db.v2';
-  const SESSION_KEY = 'cancercompass.session';
   const CATEGORIES = ['Transportation', 'Appointment assistance', 'Financial assistance', 'Other help'];
   const STATUS_LABEL = { requested: 'Requested', in_progress: 'In progress', done: 'Done', cancelled: 'Cancelled' };
   const MIN_TEXT = 3;
   const MAX_TEXT = 500;
+  const MIN_PASSWORD = 8;
+  const CACHE_PREFIX = 'cancercompass.cache.';
 
-  const externalListeners = new Set();
-  let db = null;
-
-  const nowIso = () => new Date().toISOString();
-
-  /* ------------------------------------------------------------------ seed */
-
-  function seed() {
-    const at = (days, hh, mm) => {
-      const d = new Date();
-      d.setDate(d.getDate() + days);
-      d.setHours(hh, mm, 0, 0);
-      return d.toISOString();
-    };
-    return {
-      version: 2,
-      users: [
-        { id: 'p1', name: 'Karim', role: 'patient' },
-        { id: 'f1', name: 'Rawda', role: 'family', relation: 'Sister' },
-        { id: 'f2', name: 'Omar', role: 'family', relation: 'Son' },
-      ],
-      // Which family members can see a patient's requests ("Family & contacts").
-      links: [
-        { patientId: 'p1', familyId: 'f1' },
-        { patientId: 'p1', familyId: 'f2' },
-      ],
-      appointments: [
-        { id: 'a1', patientId: 'p1', title: 'Third chemotherapy session', at: at(3, 13, 15) },
-        { id: 'a2', patientId: 'p1', title: 'Follow-up visit', at: at(12, 10, 0) },
-      ],
-      requests: [],
-      notifications: [], // generated from request changes only, no placeholders
-      messages: [],
-    };
-  }
-
-  /* ------------------------------------------------------------- persistence */
-
-  function read() {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(KEY) || 'null');
-      if (parsed && parsed.version === 2) return parsed;
-    } catch (e) {
-      /* corrupted data: start fresh below */
-    }
-    const fresh = seed();
-    localStorage.setItem(KEY, JSON.stringify(fresh));
-    return fresh;
-  }
-
-  const get = () => (db ||= read());
-  const write = () => localStorage.setItem(KEY, JSON.stringify(db));
-
-  /** Re-read before every change so a second tab's edits are never overwritten. */
-  function mutate(fn) {
-    db = read();
-    const result = fn(db);
-    write();
-    return result;
-  }
-
-  window.addEventListener('storage', (e) => {
-    if (e.key !== KEY && e.key !== null) return;
-    db = read();
-    externalListeners.forEach((fn) => fn());
-  });
-
-  /* ----------------------------------------------------------------- session */
-
-  // In the browser the signed-in person is per tab (so two tabs can play Karim and Rawda).
-  // In the iOS/Android app, or opened from the home screen, there is one window, so remember
-  // the choice between launches.
   const isNativeApp = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
-  const isHomeScreenApp =
-    window.navigator.standalone === true ||
-    (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches);
-  const sessionStore = isNativeApp || isHomeScreenApp ? localStorage : sessionStorage;
+  const cfg = window.CC_CONFIG || {};
+  const configured = !!(cfg.supabaseUrl && cfg.supabaseAnonKey && window.supabase);
+  const sb = configured
+    ? window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'cancercompass.auth' },
+      })
+    : null;
 
-  const currentUser = () => {
-    const id = sessionStore.getItem(SESSION_KEY);
-    return id ? user(id) : null;
-  };
-  const signIn = (id) => sessionStore.setItem(SESSION_KEY, id);
-  const signOut = () => sessionStore.removeItem(SESSION_KEY);
-  const hasSession = () => !!sessionStore.getItem(SESSION_KEY);
+  const listeners = new Set();
+  const emit = () => listeners.forEach((fn) => fn());
 
-  /* ----------------------------------------------------------------- queries */
+  let session = null;
+  let state = configured ? 'loading' : 'not_configured'; // loading | signed_out | needs_profile | ready | not_configured
+  let creatingProfile = false;
+  let data = empty();
+  let channel = null;
 
-  const user = (id) => get().users.find((u) => u.id === id) || null;
-  const familyUsers = () => get().users.filter((u) => u.role === 'family');
-  const isLinked = (patientId, familyId) =>
-    get().links.some((l) => l.patientId === patientId && l.familyId === familyId);
+  function empty() {
+    return { users: [], links: [], appointments: [], requests: [], notifications: [], messages: [] };
+  }
+
+  /* ------------------------------------------------------------- mapping */
+
+  const mapUser = (p) => ({ id: p.id, name: p.name, role: p.role, relation: p.relation || '', inviteCode: p.invite_code || null });
+
+  function build(rows) {
+    const history = new Map();
+    for (const h of rows.history) {
+      if (!history.has(h.request_id)) history.set(h.request_id, []);
+      history.get(h.request_id).push({ at: h.at, type: h.type, actorId: h.actor_id });
+    }
+    return {
+      users: rows.profiles.map(mapUser),
+      links: rows.links.map((l) => ({ patientId: l.patient_id, familyId: l.family_id })),
+      appointments: rows.appointments.map((a) => ({ id: a.id, patientId: a.patient_id, title: a.title, at: a.at })),
+      requests: rows.requests.map((r) => ({
+        id: r.id,
+        patientId: r.patient_id,
+        category: r.category,
+        text: r.text,
+        status: r.status,
+        assigneeId: r.assignee_id,
+        appointmentId: r.appointment_id,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        history: history.get(r.id) || [],
+      })),
+      notifications: rows.notifications.map((n) => ({
+        id: n.id,
+        recipientId: n.recipient_id,
+        type: n.type,
+        actorId: n.actor_id,
+        requestId: n.request_id,
+        patientId: n.patient_id,
+        category: n.category,
+        excerpt: n.excerpt,
+        createdAt: n.created_at,
+        read: n.read,
+      })),
+      messages: rows.messages.map((m) => ({
+        id: m.id,
+        fromId: m.from_id,
+        toId: m.to_id,
+        text: m.text,
+        quote: m.quote_request_id || m.quote_category
+          ? { requestId: m.quote_request_id, category: m.quote_category, excerpt: m.quote_excerpt || '' }
+          : null,
+        createdAt: m.created_at,
+      })),
+    };
+  }
+
+  /* ------------------------------------------------------------- loading */
+
+  const uidNow = () => (session ? session.user.id : null);
+  const cacheKey = () => CACHE_PREFIX + uidNow();
+
+  function loadCache() {
+    try {
+      const cached = JSON.parse(localStorage.getItem(cacheKey()) || 'null');
+      if (cached && cached.users) data = cached;
+    } catch (e) {
+      /* ignore damaged cache */
+    }
+  }
+
+  async function refresh() {
+    if (!session) return;
+    const q = (table, order, asc = true, limit = 1000) => sb.from(table).select('*').order(order, { ascending: asc }).limit(limit);
+    const results = await Promise.all([
+      q('profiles', 'created_at'),
+      q('links', 'created_at'),
+      q('appointments', 'at'),
+      q('requests', 'created_at', false, 500),
+      q('request_history', 'at', true, 3000),
+      q('notifications', 'created_at', false, 300),
+      q('messages', 'created_at', true, 2000),
+    ]);
+    const failed = results.find((r) => r.error);
+    if (failed) throw failed.error;
+    const [profiles, links, appointments, requests, history, notifications, messages] = results.map((r) => r.data);
+    data = build({ profiles, links, appointments, requests, history, notifications, messages });
+    try {
+      localStorage.setItem(cacheKey(), JSON.stringify(data));
+    } catch (e) {
+      /* storage full: fine, it's only a cache */
+    }
+    if (!creatingProfile) state = currentUser() ? 'ready' : 'needs_profile';
+    emit();
+  }
+
+  let refreshTimer = null;
+  function scheduleRefresh(delay = 250) {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => refresh().catch(() => {}), delay);
+  }
+
+  function subscribe() {
+    unsubscribe();
+    channel = sb
+      .channel(`cc-${uidNow()}`)
+      .on('postgres_changes', { event: '*', schema: 'public' }, () => scheduleRefresh())
+      .subscribe();
+  }
+
+  function unsubscribe() {
+    if (channel) sb.removeChannel(channel);
+    channel = null;
+  }
+
+  async function applySession(next) {
+    const prevUid = uidNow();
+    session = next;
+    if (!next) {
+      unsubscribe();
+      data = empty();
+      state = 'signed_out';
+      emit();
+      return;
+    }
+    if (prevUid !== next.user.id) {
+      data = empty();
+      loadCache();
+      if (!creatingProfile) {
+        state = currentUser() ? 'ready' : 'loading';
+        emit();
+      }
+    }
+    if (!channel) subscribe();
+    try {
+      await refresh();
+    } catch (e) {
+      // Offline with no cached data yet: show the sign-in screen's connection message.
+      if (state === 'loading') {
+        state = 'offline';
+        emit();
+      }
+    }
+  }
+
+  if (sb) {
+    // Supabase advises not to await its own calls inside this callback, so defer.
+    sb.auth.onAuthStateChange((event, next) => {
+      if (event === 'TOKEN_REFRESHED' && next && uidNow() === next.user.id) {
+        session = next;
+        return;
+      }
+      setTimeout(() => applySession(next), 0);
+    });
+    window.addEventListener('online', () => scheduleRefresh(0));
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') scheduleRefresh(0);
+    });
+  }
+
+  /* ------------------------------------------------------- account & auth */
+
+  function authReason(error) {
+    const msg = String((error && error.message) || '').toLowerCase();
+    if (msg.includes('invalid login')) return 'wrong_login';
+    if (msg.includes('already registered') || msg.includes('already been registered')) return 'email_taken';
+    if (msg.includes('password')) return 'weak_password';
+    if (msg.includes('email') && msg.includes('confirm')) return 'confirm_email';
+    if (msg.includes('valid email') || msg.includes('invalid email') || msg.includes('email address')) return 'bad_email';
+    if (msg.includes('fetch') || msg.includes('network')) return 'network';
+    return 'unknown';
+  }
+
+  async function createProfile({ name, role, relation }) {
+    const { error } = await sb.rpc('create_profile', { p_name: name.trim(), p_role: role, p_relation: (relation || '').trim() });
+    if (error) return { ok: false, reason: 'network' };
+    creatingProfile = false;
+    await refresh().catch(() => {});
+    return { ok: true };
+  }
+
+  async function signUp({ name, email, password, role, relation }) {
+    creatingProfile = true;
+    try {
+      const { data: d, error } = await sb.auth.signUp({ email: email.trim(), password });
+      if (error) return { ok: false, reason: authReason(error) };
+      if (!d.session) return { ok: false, reason: 'confirm_email' };
+      session = d.session;
+      return await createProfile({ name, role, relation });
+    } catch (e) {
+      return { ok: false, reason: 'network' };
+    } finally {
+      creatingProfile = false;
+      if (session) state = currentUser() ? 'ready' : 'needs_profile';
+      emit();
+    }
+  }
+
+  async function signIn(email, password) {
+    try {
+      const { error } = await sb.auth.signInWithPassword({ email: email.trim(), password });
+      return error ? { ok: false, reason: authReason(error) } : { ok: true };
+    } catch (e) {
+      return { ok: false, reason: 'network' };
+    }
+  }
+
+  async function signOut() {
+    try {
+      localStorage.removeItem(cacheKey());
+    } catch (e) {
+      /* ignore */
+    }
+    await sb.auth.signOut().catch(() => {});
+    await applySession(null);
+  }
+
+  /* ---------------------------------------------------------------- queries */
+
+  const user = (id) => data.users.find((u) => u.id === id) || null;
+  const currentUser = () => (session ? user(session.user.id) : null);
+  const isLinked = (patientId, familyId) => data.links.some((l) => l.patientId === patientId && l.familyId === familyId);
   const familyOf = (patientId) =>
-    get().links.filter((l) => l.patientId === patientId).map((l) => user(l.familyId)).filter(Boolean);
+    data.links.filter((l) => l.patientId === patientId).map((l) => user(l.familyId)).filter(Boolean);
   const patientsOf = (familyId) =>
-    get().links.filter((l) => l.familyId === familyId).map((l) => user(l.patientId)).filter(Boolean);
+    data.links.filter((l) => l.familyId === familyId).map((l) => user(l.patientId)).filter(Boolean);
 
-  const request = (id) => get().requests.find((r) => r.id === id) || null;
+  const request = (id) => data.requests.find((r) => r.id === id) || null;
 
   function canView(viewer, req) {
     if (!viewer || !req) return false;
     return viewer.role === 'patient' ? req.patientId === viewer.id : isLinked(req.patientId, viewer.id);
   }
 
-  function requestsFor(viewer) {
-    if (!viewer) return [];
-    return get()
-      .requests.filter((r) => canView(viewer, r))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
+  const requestsFor = (viewer) =>
+    viewer ? data.requests.filter((r) => canView(viewer, r)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) : [];
 
   const notificationsFor = (userId) =>
-    get()
-      .notifications.filter((n) => n.recipientId === userId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const unreadCount = (userId) => get().notifications.filter((n) => n.recipientId === userId && !n.read).length;
+    data.notifications.filter((n) => n.recipientId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const unreadCount = (userId) => data.notifications.filter((n) => n.recipientId === userId && !n.read).length;
 
-  const appointment = (id) => get().appointments.find((a) => a.id === id) || null;
+  const appointment = (id) => data.appointments.find((a) => a.id === id) || null;
   function appointmentsFor(patientId, upcomingOnly = true) {
     const cutoff = Date.now() - 60 * 60 * 1000;
-    return get()
-      .appointments.filter((a) => a.patientId === patientId && (!upcomingOnly || new Date(a.at) >= cutoff))
+    return data.appointments
+      .filter((a) => a.patientId === patientId && (!upcomingOnly || new Date(a.at) >= cutoff))
       .sort((a, b) => a.at.localeCompare(b.at));
   }
 
   const thread = (a, b) =>
-    get()
-      .messages.filter((m) => (m.fromId === a && m.toId === b) || (m.fromId === b && m.toId === a))
+    data.messages
+      .filter((m) => (m.fromId === a && m.toId === b) || (m.fromId === b && m.toId === a))
       .sort((x, y) => x.createdAt.localeCompare(y.createdAt));
 
-  /* ------------------------------------------------------- request lifecycle */
+  /* ---------------------------------------------------------------- changes */
 
   function validateDraft({ category, text }) {
     if (!CATEGORIES.includes(category)) return { ok: false, reason: 'category' };
@@ -160,208 +299,107 @@ CC.store = (() => {
     return { ok: true };
   }
 
-  /** Append to history and notify everyone involved except the actor. */
-  function record(d, req, type, actorId) {
-    const at = nowIso();
-    req.updatedAt = at;
-    req.history.push({ at, type, actorId });
-    const involved = [req.patientId, ...d.links.filter((l) => l.patientId === req.patientId).map((l) => l.familyId)];
-    involved
-      .filter((id) => id !== actorId)
-      .forEach((recipientId) =>
-        d.notifications.push({
-          id: uid('n'),
-          recipientId,
-          type, // created | edited | cancelled | taken | done
-          actorId,
-          requestId: req.id,
-          patientId: req.patientId,
-          category: req.category,
-          excerpt: excerpt(req.text, 80),
-          createdAt: at,
-          read: false,
-        })
-      );
+  /** Calls a database function; network or permission failures come back as { ok: false, reason: 'network' }. */
+  async function call(fn, args) {
+    try {
+      const { data: out, error } = await sb.rpc(fn, args);
+      if (error) return { ok: false, reason: 'network', error };
+      await refresh().catch(() => {});
+      return out && typeof out === 'object' ? out : { ok: true, value: out };
+    } catch (e) {
+      return { ok: false, reason: 'network' };
+    }
   }
 
-  function createRequest(patientId, draft) {
-    return mutate((d) => {
-      const v = validateDraft(draft);
-      if (!v.ok) return v;
-      const at = nowIso();
-      const req = {
-        id: uid('r'),
-        patientId,
-        category: draft.category,
-        text: draft.text.trim(),
-        status: 'requested',
-        assigneeId: null,
-        appointmentId: draft.appointmentId || null,
-        createdAt: at,
-        updatedAt: at,
-        history: [],
-      };
-      d.requests.push(req);
-      record(d, req, 'created', patientId);
-      return { ok: true, request: req, sharedWith: d.links.filter((l) => l.patientId === patientId).length };
+  async function createRequest(patientId, draft) {
+    const v = validateDraft(draft);
+    if (!v.ok) return v;
+    const r = await call('create_request', {
+      p_category: draft.category,
+      p_text: draft.text,
+      p_appointment: draft.appointmentId || null,
     });
+    return r.ok ? { ok: true, request: request(r.id), sharedWith: r.shared_with } : r;
   }
 
-  function updateRequest(id, actorId, draft) {
-    return mutate((d) => {
-      const req = d.requests.find((r) => r.id === id);
-      if (!req || req.patientId !== actorId) return { ok: false, reason: 'not_allowed' };
-      if (req.status !== 'requested') return { ok: false, reason: 'locked', request: req };
-      const v = validateDraft(draft);
-      if (!v.ok) return v;
-      const next = { category: draft.category, text: draft.text.trim(), appointmentId: draft.appointmentId || null };
-      if (next.category === req.category && next.text === req.text && next.appointmentId === req.appointmentId) {
-        return { ok: true, unchanged: true, request: req };
-      }
-      Object.assign(req, next);
-      record(d, req, 'edited', actorId);
-      return { ok: true, request: req };
+  async function updateRequest(id, actorId, draft) {
+    const v = validateDraft(draft);
+    if (!v.ok) return v;
+    const r = await call('update_request', {
+      p_id: id,
+      p_category: draft.category,
+      p_text: draft.text,
+      p_appointment: draft.appointmentId || null,
     });
+    return { ...r, request: request(id) };
   }
 
-  function cancelRequest(id, actorId) {
-    return mutate((d) => {
-      const req = d.requests.find((r) => r.id === id);
-      if (!req || req.patientId !== actorId) return { ok: false, reason: 'not_allowed' };
-      if (req.status !== 'requested') return { ok: false, reason: 'locked', request: req };
-      req.status = 'cancelled';
-      record(d, req, 'cancelled', actorId);
-      return { ok: true, request: req };
-    });
+  const cancelRequest = async (id) => ({ ...(await call('cancel_request', { p_id: id })), request: request(id) });
+  const takeRequest = async (id) => ({ ...(await call('take_request', { p_id: id })), request: request(id) });
+  const completeRequest = async (id) => ({ ...(await call('complete_request', { p_id: id })), request: request(id) });
+
+  /** Marks read on screen at once; the database catches up in the background. */
+  function markRead(notificationId, userId) {
+    const n = data.notifications.find((x) => x.id === notificationId && x.recipientId === userId);
+    if (!n) return null;
+    if (!n.read) {
+      n.read = true;
+      sb.rpc('mark_read', { p_id: notificationId }).then(() => {}, () => {});
+    }
+    return n;
   }
 
-  /** Only one family member can take a request: the check runs on freshly read data. */
-  function takeRequest(id, familyId) {
-    return mutate((d) => {
-      const req = d.requests.find((r) => r.id === id);
-      if (!req || !d.links.some((l) => l.patientId === req.patientId && l.familyId === familyId)) {
-        return { ok: false, reason: 'not_allowed' };
-      }
-      if (req.status !== 'requested' || req.assigneeId) return { ok: false, reason: req.status, request: req };
-      req.status = 'in_progress';
-      req.assigneeId = familyId;
-      record(d, req, 'taken', familyId);
-      return { ok: true, request: req };
-    });
+  function markAllRead(userId) {
+    data.notifications.forEach((n) => n.recipientId === userId && (n.read = true));
+    sb.rpc('mark_all_read').then(() => {}, () => {});
   }
 
-  function completeRequest(id, familyId) {
-    return mutate((d) => {
-      const req = d.requests.find((r) => r.id === id);
-      if (!req || req.assigneeId !== familyId || req.status !== 'in_progress') {
-        return { ok: false, reason: 'not_allowed', request: req };
-      }
-      req.status = 'done';
-      record(d, req, 'done', familyId);
-      return { ok: true, request: req };
-    });
-  }
-
-  /* ----------------------------------------------------------- notifications */
-
-  const markRead = (notificationId, userId) =>
-    mutate((d) => {
-      const n = d.notifications.find((x) => x.id === notificationId && x.recipientId === userId);
-      if (n) n.read = true;
-      return n || null;
-    });
-
-  const markAllRead = (userId) =>
-    mutate((d) => d.notifications.forEach((n) => n.recipientId === userId && (n.read = true)));
-
-  const markThreadRead = (userId, otherId) =>
-    mutate((d) =>
-      d.notifications.forEach((n) => {
-        if (n.recipientId === userId && n.type === 'message' && n.actorId === otherId) n.read = true;
-      })
-    );
-
-  /* ---------------------------------------------------------------- messages */
-
-  function sendMessage(fromId, toId, text, quoteRequestId) {
-    return mutate((d) => {
-      const clean = String(text || '').trim();
-      if (!clean) return { ok: false };
-      const req = quoteRequestId ? d.requests.find((r) => r.id === quoteRequestId) : null;
-      const at = nowIso();
-      const msg = {
-        id: uid('m'),
-        fromId,
-        toId,
-        text: clean,
-        quote: req ? { requestId: req.id, category: req.category, excerpt: excerpt(req.text, 80) } : null,
-        createdAt: at,
-      };
-      d.messages.push(msg);
-      d.notifications.push({
-        id: uid('n'),
-        recipientId: toId,
-        type: 'message',
-        actorId: fromId,
-        requestId: req ? req.id : null,
-        patientId: null,
-        category: req ? req.category : null,
-        excerpt: excerpt(clean, 80),
-        createdAt: at,
-        read: false,
-      });
-      return { ok: true, message: msg };
-    });
-  }
-
-  /* ------------------------------------------------- appointments & contacts */
-
-  const addAppointment = (patientId, { title, at }) =>
-    mutate((d) => {
-      const appt = { id: uid('a'), patientId, title: title.trim(), at };
-      d.appointments.push(appt);
-      return appt;
-    });
-
-  const linkFamily = (patientId, familyId) =>
-    mutate((d) => {
-      if (!d.links.some((l) => l.patientId === patientId && l.familyId === familyId)) {
-        d.links.push({ patientId, familyId });
+  function markThreadRead(userId, otherId) {
+    let changed = false;
+    data.notifications.forEach((n) => {
+      if (n.recipientId === userId && n.type === 'message' && n.actorId === otherId && !n.read) {
+        n.read = true;
+        changed = true;
       }
     });
-
-  const unlinkFamily = (patientId, familyId) =>
-    mutate((d) => {
-      d.links = d.links.filter((l) => !(l.patientId === patientId && l.familyId === familyId));
-    });
-
-  const addFamilyMember = (patientId, { name, relation }) =>
-    mutate((d) => {
-      const u = { id: uid('f'), name: name.trim(), role: 'family', relation: (relation || '').trim() };
-      d.users.push(u);
-      d.links.push({ patientId, familyId: u.id });
-      return u;
-    });
-
-  function reset() {
-    db = seed();
-    write();
+    if (changed) sb.rpc('mark_thread_read', { p_other: otherId }).then(() => {}, () => {});
   }
 
-  const onExternalChange = (fn) => externalListeners.add(fn);
+  const sendMessage = (fromId, toId, text, quoteRequestId) =>
+    call('send_message', { p_to: toId, p_text: text, p_quote: quoteRequestId || null });
+
+  const addAppointment = (patientId, { title, at }) => call('add_appointment', { p_title: title, p_at: at });
+
+  const unlinkFamily = (patientId, familyId) => call('remove_family', { p_family: familyId });
+
+  async function joinWithCode(code) {
+    const r = await call('join_with_code', { p_code: code });
+    if (!r.ok) return r;
+    return r.value ? { ok: true, patientName: r.value } : { ok: false, reason: 'wrong_code' };
+  }
+
+  async function newInviteCode() {
+    const r = await call('new_invite_code', {});
+    return r.ok ? { ok: true, code: r.value } : r;
+  }
+
+  const onExternalChange = (fn) => listeners.add(fn);
 
   return {
     CATEGORIES,
     STATUS_LABEL,
     MIN_TEXT,
     MAX_TEXT,
+    MIN_PASSWORD,
     isNativeApp,
-    currentUser,
+    state: () => state,
+    hasSession: () => !!session,
+    signUp,
     signIn,
     signOut,
-    hasSession,
+    createProfile,
+    currentUser,
     user,
-    familyUsers,
     isLinked,
     familyOf,
     patientsOf,
@@ -384,10 +422,10 @@ CC.store = (() => {
     markThreadRead,
     sendMessage,
     addAppointment,
-    linkFamily,
     unlinkFamily,
-    addFamilyMember,
-    reset,
+    joinWithCode,
+    newInviteCode,
+    refresh: () => refresh().catch(() => {}),
     onExternalChange,
   };
 })();
